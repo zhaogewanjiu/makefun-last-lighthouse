@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>The Last Lighthouse — a maze of tide and stone</title>
+<style>
+  html,body{margin:0;padding:0;background:#030c16;color:#e8dcc0;font-family:Georgia,'Times New Roman',serif}
+  body{display:flex;align-items:center;justify-content:center;min-height:100vh;background:radial-gradient(1200px 700px at 50% 30%,#0a2438 0%,#030c16 70%)}
+  canvas{box-shadow:0 18px 70px rgba(0,0,0,.75),0 0 0 1px #2a3f52;border-radius:6px}
+</style></head>
+<body>
+<canvas id="c" width="1180" height="760"></canvas>
+<script>
+'use strict';
+// THE LAST LIGHTHOUSE — an original maze game. You are the keeper of a
+// half-drowned lighthouse. Gather three beacon fragments in the flooded
+// stone labyrinth, then reach the golden stair before the tide clock
+// runs out. Your lantern reveals nearby corridors; the chart on the
+// right fills in permanently as you explore.
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const W = 1180, H = 760;
+const COLS = 27, ROWS = 19, TILE = 30;
+const MX = 36, MY = 92;                 // maze origin
+const SIDE = 880;                       // sidebar x
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+let seed = parseInt(params.get('seed') || '7', 10) || 7;
+function rnd(){ seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+
+// ---- maze generation: recursive backtracker + a few loops knocked out
+let walls, seen, frags, exit, player, level, moves, startAt, elapsed, state, msg, tide;
+function genMaze(){
+  walls = Array.from({length: ROWS}, () => Array.from({length: COLS}, () => [1,1,1,1])); // N E S W
+  const vis = Array.from({length: ROWS}, () => Array(COLS).fill(false));
+  const stack = [[0,0]]; vis[0][0] = true;
+  const D = [[0,-1,0,2],[1,0,1,3],[0,1,2,0],[-1,0,3,1]];
+  while (stack.length){
+    const [cx,cy] = stack[stack.length-1];
+    const opts = D.filter(([dx,dy]) => {
+      const nx=cx+dx, ny=cy+dy;
+      return nx>=0 && ny>=0 && nx<COLS && ny<ROWS && !vis[ny][nx];
+    });
+    if (!opts.length){ stack.pop(); continue; }
+    const [dx,dy,w,ow] = opts[(rnd()*opts.length)|0];
+    walls[cy][cx][w] = 0; walls[cy+dy][cx+dx][ow] = 0;
+    vis[cy+dy][cx+dx] = true; stack.push([cx+dx, cy+dy]);
+  }
+  // knock out extra walls so the labyrinth loops instead of dead-ending everywhere
+  for (let i=0;i<COLS*ROWS/7;i++){
+    const x=(rnd()*COLS)|0, y=(rnd()*ROWS)|0, d=(rnd()*4)|0;
+    const [dx,dy,w,ow]=D[d], nx=x+dx, ny=y+dy;
+    if (nx>=0&&ny>=0&&nx<COLS&&ny<ROWS){ walls[y][x][w]=0; walls[ny][nx][ow]=0; }
+  }
+}
+function distMap(sx,sy){
+  const d = Array.from({length:ROWS},()=>Array(COLS).fill(-1));
+  const q=[[sx,sy]]; d[sy][sx]=0;
+  const D=[[0,-1,0],[1,0,1],[0,1,2],[-1,0,3]];
+  while(q.length){ const [x,y]=q.shift();
+    for(const [dx,dy,w] of D){ if(walls[y][x][w]) continue;
+      const nx=x+dx, ny=y+dy;
+      if(nx>=0&&ny>=0&&nx<COLS&&ny<ROWS&&d[ny][nx]<0){ d[ny][nx]=d[y][x]+1; q.push([nx,ny]); } } }
+  return d;
+}
+function newRun(lv){
+  level = lv; seed = 1000 + lv*137 + (parseInt(params.get('seed')||'7',10)||7);
+  genMaze();
+  seen = Array.from({length:ROWS},()=>Array(COLS).fill(false));
+  player = {x:0,y:ROWS-1};
+  exit = {x:COLS-1,y:0};
+  const d = distMap(player.x,player.y);
+  // three fragments: far apart, far from the start, never on the exit
+  const cand = [];
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)
+    if(d[y][x]>14 && !(x===exit.x&&y===exit.y)) cand.push([d[y][x]+rnd()*18,x,y]);
+  cand.sort((a,b)=>b[0]-a[0]);
+  frags = [];
+  for(const [,x,y] of cand){
+    if(frags.every(f=>Math.abs(f.x-x)+Math.abs(f.y-y)>9)) frags.push({x,y,got:false});
+    if(frags.length===3) break;
+  }
+  moves = 0; elapsed = 0; startAt = performance.now(); state = 'play';
+  tide = 240 - (lv-1)*30;
+  msg = 'Find the three beacon fragments, then climb the golden stair.';
+  reveal();
+  if (SHOT==='play' || SHOT==='end'){
+    // deterministic mid/late-game tableau for screenshots: walk the true
+    // shortest path partway, charting as we go
+    const path = pathTo(exit.x, exit.y);
+    const steps = SHOT==='end' ? path.length-1 : Math.floor(path.length*0.45);
+    for(let i=0;i<=steps && i<path.length;i++){ player={x:path[i][0],y:path[i][1]}; reveal(); }
+    moves = steps + 23; elapsed = SHOT==='end' ? 171 : 96;
+    frags.forEach((f,i)=>{ if(SHOT==='end' || i<2){ f.got=true; } });
+    if (SHOT==='end'){ state='won'; msg='The beacon burns again.'; }
+    else msg = 'Two fragments hum in your coat. The tide is turning.';
+  }
+  if (SHOT==='start'){ msg='The sea is rising. Light the beacon.'; }
+}
+function reveal(){
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)
+    if(Math.abs(x-player.x)+Math.abs(y-player.y)<=4) seen[y][x]=true;
+}
+function pathTo(tx,ty){
+  const prev = new Map(), q=[[player.x,player.y]], key=(x,y)=>y*COLS+x;
+  prev.set(key(player.x,player.y), null);
+  const D=[[0,-1,0],[1,0,1],[0,1,2],[-1,0,3]];
+  while(q.length){ const [x,y]=q.shift();
+    if(x===tx&&y===ty) break;
+    for(const [dx,dy,w] of D){ if(walls[y][x][w]) continue;
+      const nx=x+dx, ny=y+dy;
+      if(nx>=0&&ny>=0&&nx<COLS&&ny<ROWS&&!prev.has(key(nx,ny))){
+        prev.set(key(nx,ny),[x,y]); q.push([nx,ny]); } } }
+  if(!prev.has(key(tx,ty))) return [];
+  const path=[]; let cur=[tx,ty];
+  while(cur){ path.push(cur); cur=prev.get(key(cur[0],cur[1])); }
+  return path.reverse();
+}
+// ---- sound: tiny synthesized chimes, no assets
+let AC=null;
+function tone(f,t=0.12,type='sine',g=0.05){
+  try{ AC = AC || new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(), gn=AC.createGain();
+    o.type=type; o.frequency.value=f; gn.gain.setValueAtTime(g,AC.currentTime);
+    gn.gain.exponentialRampToValueAtTime(0.0001,AC.currentTime+t);
+    o.connect(gn).connect(AC.destination); o.start(); o.stop(AC.currentTime+t);
+  }catch(e){}
+}
+function tryMove(dx,dy,w){
+  if(state!=='play') return;
+  if(walls[player.y][player.x][w]){ tone(90,0.08,'triangle',0.03); return; }
+  player.x+=dx; player.y+=dy; moves++; reveal(); tone(220+moves%5*30,0.05,'sine',0.015);
+  for(const f of frags) if(!f.got && f.x===player.x && f.y===player.y){
+    f.got=true; tone(880,0.25); setTimeout(()=>tone(1320,0.3),90);
+    msg = frags.every(g=>g.got) ? 'All three fragments sing. To the golden stair!'
+        : 'A beacon fragment, warm as a held coin. ' + frags.filter(g=>g.got).length + ' of 3.';
+  }
+  if(player.x===exit.x && player.y===exit.y){
+    if(frags.every(f=>f.got)){ state='won'; tone(660,0.4); setTimeout(()=>tone(990,0.5),150);
+      msg='The beacon burns again. The sea turns away.'; }
+    else msg='The stair is dark. The beacon needs all three fragments.';
+  }
+}
+addEventListener('keydown', e=>{
+  const k=e.key.toLowerCase();
+  if(k==='arrowup'||k==='w') tryMove(0,-1,0);
+  else if(k==='arrowright'||k==='d') tryMove(1,0,1);
+  else if(k==='arrowdown'||k==='s') tryMove(0,1,2);
+  else if(k==='arrowleft'||k==='a') tryMove(-1,0,3);
+  else if(k==='r') newRun(level);
+  else if(k===' '||k==='enter'){ if(state==='won') newRun(level+1); else if(state==='lost') newRun(level); }
+  if(k.startsWith('arrow')||k===' ') e.preventDefault();
+});
+cv.addEventListener('click', e=>{
+  const r=cv.getBoundingClientRect();
+  const x=Math.floor((e.clientX-r.left)*(W/r.width)-MX)/TILE|0;
+  const y=Math.floor((e.clientY-r.top)*(H/r.height)-MY)/TILE|0;
+  if(x<0||y<0||x>=COLS||y>=ROWS||state!=='play') return;
+  const path=pathTo(x,y);
+  if(path.length>1){ // walk the discovered route step by step
+    let i=1; const step=()=>{ if(i>=path.length) return;
+      const [nx,ny]=path[i++]; const dx=nx-player.x, dy=ny-player.y;
+      tryMove(dx,dy, dy<0?0:dx>0?1:dy>0?2:3); setTimeout(step,70); };
+    step();
+  }
+});
+// ---- drawing
+function fmt(s){ s=Math.max(0,Math.floor(s)); return String((s/60)|0).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
+function draw(now){
+  const t = now/1000;
+  if(state==='play' && !SHOT){
+    elapsed = (now-startAt)/1000;
+    if(elapsed>tide){ state='lost'; msg='The tide took the stair. Press Space to try again.'; }
+  }
+  // backdrop
+  const bg=ctx.createLinearGradient(0,0,0,H);
+  bg.addColorStop(0,'#0a2438'); bg.addColorStop(1,'#030c16');
+  ctx.fillStyle=bg; ctx.fillRect(0,0,W,H);
+  // title
+  ctx.textAlign='left'; ctx.fillStyle='#f2e3b3';
+  ctx.font='small-caps 700 34px Georgia'; ctx.fillText('THE LAST LIGHTHOUSE',36,48);
+  ctx.font='italic 15px Georgia'; ctx.fillStyle='#9fb8c8';
+  ctx.fillText('Floor ' + level + ' of the drowned tower — gather the fragments, beat the tide',36,72);
+  // maze floor + water shimmer
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    const px=MX+x*TILE, py=MY+y*TILE;
+    const d=Math.hypot(x-player.x,y-player.y);
+    const lit = state==='won' ? 1 : Math.max(0, 1-d/6.5);
+    if(!seen[y][x] && lit<=0){ ctx.fillStyle='#050f1a'; ctx.fillRect(px,py,TILE,TILE); continue; }
+    const base = seen[y][x] ? 0.35 : 0;
+    const v = Math.max(base, lit);
+    const rC=14+v*38, gC=38+v*62, bC=58+v*70;
+    ctx.fillStyle=`rgb(${rC|0},${gC|0},${bC|0})`; ctx.fillRect(px,py,TILE,TILE);
+    // flooded sheen
+    ctx.fillStyle=`rgba(110,220,230,${0.05+0.05*Math.sin(t*1.7+x*0.8+y*1.3)})`;
+    ctx.fillRect(px,py+TILE-7,TILE,3);
+    if((x*7+y*13)%11===0){ ctx.fillStyle=`rgba(120,255,210,${0.25*v})`;
+      ctx.beginPath(); ctx.arc(px+8+(x%3)*7,py+9+(y%4)*5,2.2,0,7); ctx.fill(); }
+  }
+  // exit: golden stair + beacon diamond, visible through the dark
+  {
+    const px=MX+exit.x*TILE, py=MY+exit.y*TILE, pulse=0.6+0.4*Math.sin(t*3);
+    const g=ctx.createRadialGradient(px+15,py+15,2,px+15,py+15,52);
+    g.addColorStop(0,`rgba(255,205,90,${0.75*pulse})`); g.addColorStop(1,'rgba(255,205,90,0)');
+    ctx.fillStyle=g; ctx.fillRect(px-40,py-40,TILE+80,TILE+80);
+    ctx.fillStyle='#f7c948';
+    for(let i=0;i<4;i++) ctx.fillRect(px+4+i*2, py+22-i*5, TILE-8-i*4, 4);
+    ctx.save(); ctx.translate(px+15,py+6); ctx.rotate(Math.PI/4);
+    ctx.fillStyle='#ffe9a8'; ctx.fillRect(-5,-5,10,10); ctx.restore();
+  }
+  // fragments
+  for(const f of frags){ if(f.got) continue;
+    const px=MX+f.x*TILE+15, py=MY+f.y*TILE+15+Math.sin(t*2.4+f.x)*2;
+    const g=ctx.createRadialGradient(px,py,1,px,py,26);
+    g.addColorStop(0,'rgba(140,255,225,.9)'); g.addColorStop(1,'rgba(140,255,225,0)');
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(px,py,26,0,7); ctx.fill();
+    ctx.save(); ctx.translate(px,py); ctx.rotate(t*1.5);
+    ctx.fillStyle='#b8ffe9'; ctx.fillRect(-4,-4,8,8); ctx.restore();
+  }
+  // walls: graphite stone with brass-lit edges near the lantern
+  ctx.lineCap='round';
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    if(!seen[y][x] && Math.hypot(x-player.x,y-player.y)>6.5 && state!=='won') continue;
+    const px=MX+x*TILE, py=MY+y*TILE, d=Math.hypot(x-player.x,y-player.y);
+    const v=state==='won'?1:Math.max(seen[y][x]?0.3:0, 1-d/6.5);
+    ctx.strokeStyle=`rgb(${(38+v*70)|0},${(52+v*74)|0},${(66+v*80)|0})`;
+    ctx.lineWidth=5;
+    const w=walls[y][x];
+    ctx.beginPath();
+    if(w[0]){ctx.moveTo(px,py);ctx.lineTo(px+TILE,py);}
+    if(w[1]){ctx.moveTo(px+TILE,py);ctx.lineTo(px+TILE,py+TILE);}
+    if(w[2]){ctx.moveTo(px,py+TILE);ctx.lineTo(px+TILE,py+TILE);}
+    if(w[3]){ctx.moveTo(px,py);ctx.lineTo(px,py+TILE);}
+    ctx.stroke();
+  }
+  // lantern glow + keeper in a yellow raincoat
+  {
+    const px=MX+player.x*TILE+15, py=MY+player.y*TILE+15;
+    const g=ctx.createRadialGradient(px,py,4,px,py,120);
+    g.addColorStop(0,'rgba(255,190,90,.5)'); g.addColorStop(1,'rgba(255,190,90,0)');
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(px,py,120,0,7); ctx.fill();
+    ctx.fillStyle='#f2c531'; // raincoat
+    ctx.beginPath(); ctx.moveTo(px,py-11); ctx.lineTo(px+8,py+10); ctx.lineTo(px-8,py+10); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#f7d9b0'; ctx.beginPath(); ctx.arc(px,py-8,5,0,7); ctx.fill(); // face
+    ctx.fillStyle='#d9a51f'; ctx.fillRect(px-7,py-14,14,4); // sou'wester brim
+    ctx.fillStyle='#ffe9a8'; ctx.beginPath(); ctx.arc(px+10,py+2,3.4,0,7); ctx.fill(); // lantern
+    ctx.strokeStyle='#8a6a2a'; ctx.lineWidth=1.6;
+    ctx.beginPath(); ctx.moveTo(px+5,py-2); ctx.lineTo(px+10,py-2); ctx.stroke();
+  }
+  // ---- sidebar: brass-trimmed chart room
+  ctx.fillStyle='rgba(6,20,34,.92)'; ctx.fillRect(SIDE,92,264,ROWS*TILE);
+  ctx.strokeStyle='#8a6a2a'; ctx.lineWidth=2; ctx.strokeRect(SIDE,92,264,ROWS*TILE);
+  ctx.fillStyle='#f2e3b3'; ctx.font='small-caps 700 19px Georgia';
+  ctx.fillText('KEEPER\u2019S CHART',SIDE+18,124);
+  // tide clock
+  const left=Math.max(0,tide-elapsed), frac=left/tide;
+  ctx.beginPath(); ctx.arc(SIDE+52,182,34,0,7);
+  ctx.fillStyle='#0d2c44'; ctx.fill(); ctx.strokeStyle='#8a6a2a'; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(SIDE+52,182);
+  ctx.arc(SIDE+52,182,30,-Math.PI/2,-Math.PI/2+frac*Math.PI*2); ctx.closePath();
+  ctx.fillStyle=frac<0.25?'#e4572e':'#2e86ab'; ctx.fill();
+  ctx.fillStyle='#cfe3ee'; ctx.font='13px Georgia'; ctx.fillText('tide',SIDE+40,232);
+  // timer + moves
+  ctx.fillStyle='#f7ecd0'; ctx.font='700 40px Georgia'; ctx.fillText(fmt(elapsed),SIDE+104,196);
+  ctx.font='14px Georgia'; ctx.fillStyle='#9fb8c8';
+  ctx.fillText('elapsed · tide in ' + fmt(left),SIDE+106,220);
+  ctx.fillStyle='#f7ecd0'; ctx.font='700 30px Georgia'; ctx.fillText(String(moves),SIDE+104,262);
+  ctx.font='14px Georgia'; ctx.fillStyle='#9fb8c8'; ctx.fillText('steps taken',SIDE+106,284);
+  // fragment sockets
+  ctx.fillStyle='#f2e3b3'; ctx.font='small-caps 700 16px Georgia';
+  ctx.fillText('BEACON FRAGMENTS',SIDE+18,322);
+  frags.forEach((f,i)=>{
+    const cx=SIDE+44+i*62, cy=356;
+    ctx.beginPath(); ctx.arc(cx,cy,21,0,7);
+    ctx.fillStyle=f.got?'#14532d':'#0d2c44'; ctx.fill();
+    ctx.strokeStyle='#8a6a2a'; ctx.lineWidth=2; ctx.stroke();
+    if(f.got){ ctx.save(); ctx.translate(cx,cy); ctx.rotate(Math.PI/4);
+      ctx.fillStyle='#8cffe1'; ctx.fillRect(-7,-7,14,14); ctx.restore(); }
+    else { ctx.fillStyle='#54707f'; ctx.font='18px Georgia'; ctx.fillText('?',cx-5,cy+6); }
+  });
+  // minimap that fills as you go
+  ctx.fillStyle='#f2e3b3'; ctx.font='small-caps 700 16px Georgia';
+  ctx.fillText('CHART OF THE FLOOR',SIDE+18,414);
+  const mm=8, ox=SIDE+24, oy=428;
+  ctx.fillStyle='#04101e'; ctx.fillRect(ox-4,oy-4,COLS*mm+8,ROWS*mm+8);
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    if(!seen[y][x] && state!=='won') continue;
+    ctx.fillStyle='#1d4a63'; ctx.fillRect(ox+x*mm,oy+y*mm,mm-1,mm-1);
+  }
+  ctx.fillStyle='#f7c948'; ctx.fillRect(ox+exit.x*mm-1,oy+exit.y*mm-1,mm+1,mm+1);
+  for(const f of frags) if(!f.got){ ctx.fillStyle='#8cffe1'; ctx.fillRect(ox+f.x*mm+1,oy+f.y*mm+1,mm-3,mm-3); }
+  ctx.fillStyle='#fff3c4'; ctx.beginPath();
+  ctx.arc(ox+player.x*mm+mm/2,oy+player.y*mm+mm/2,4,0,7); ctx.fill();
+  const explored = seen.flat().filter(Boolean).length;
+  ctx.fillStyle='#9fb8c8'; ctx.font='14px Georgia';
+  ctx.fillText('charted ' + Math.round(explored/(COLS*ROWS)*100) + '% of this floor',SIDE+18,oy+ROWS*mm+26);
+  // message + controls strip
+  ctx.fillStyle='rgba(6,20,34,.92)'; ctx.fillRect(36,92+ROWS*TILE+12,1108,64);
+  ctx.strokeStyle='#8a6a2a'; ctx.lineWidth=1.5; ctx.strokeRect(36,92+ROWS*TILE+12,1108,64);
+  ctx.fillStyle='#f7ecd0'; ctx.font='italic 19px Georgia'; ctx.fillText(msg,56,92+ROWS*TILE+40);
+  ctx.fillStyle='#9fb8c8'; ctx.font='14px Georgia';
+  ctx.fillText('WASD / arrows to walk · click a charted corridor to stroll there · R restarts the floor',56,92+ROWS*TILE+64);
+  // end overlays
+  if(state==='won'||state==='lost'){
+    ctx.fillStyle='rgba(3,10,20,.55)'; ctx.fillRect(MX,MY,COLS*TILE,ROWS*TILE);
+    const bx=MX+COLS*TILE/2-250, by=MY+150;
+    ctx.fillStyle='rgba(8,28,46,.96)'; ctx.fillRect(bx,by,500,220);
+    ctx.strokeStyle='#c9a227'; ctx.lineWidth=3; ctx.strokeRect(bx,by,500,220);
+    ctx.textAlign='center'; ctx.fillStyle='#ffe9a8';
+    ctx.font='small-caps 700 38px Georgia';
+    ctx.fillText(state==='won'?'THE BEACON BURNS':'THE TIDE WINS',bx+250,by+64);
+    ctx.font='19px Georgia'; ctx.fillStyle='#e8dcc0';
+    const medal = elapsed<150&&moves<190?'Gold keeper':elapsed<210?'Silver keeper':'Brass keeper';
+    ctx.fillText(state==='won'?medal+' — floor '+level+' relit':'The stair went under on floor '+level,bx+250,by+104);
+    ctx.fillText('Time ' + fmt(elapsed) + ' · Steps ' + moves + ' · Charted ' +
+      Math.round(seen.flat().filter(Boolean).length/(COLS*ROWS)*100) + '%',bx+250,by+140);
+    ctx.font='italic 16px Georgia'; ctx.fillStyle='#9fb8c8';
+    ctx.fillText(state==='won'?'Press Space to climb to the next floor':'Press Space to try the floor again',bx+250,by+182);
+    ctx.textAlign='left';
+  }
+  requestAnimationFrame(draw);
+}
+newRun(1);
+requestAnimationFrame(draw);
+</script>
+</body></html>
